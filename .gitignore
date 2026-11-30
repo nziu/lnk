@@ -1,2 +1,20 @@
-.vscode/settings.json
-.github/copilot-instructions.md
+# Binaries and test binaries (go build / go test -c)
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+
+# Coverage and profiling output (go test -coverprofile / -cpuprofile / -memprofile)
+*.out
+
+# Go workspace (local multi-module experiments)
+go.work
+go.work.sum
+
+# Stray shortcuts from manual experiments - this package creates .lnk files
+*.lnk
+
+# Editor (personal, not shared)
+.vscode/

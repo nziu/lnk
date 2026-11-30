@@ -9,10 +9,24 @@ on:
 jobs:
   test:
     runs-on: windows-latest
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        go-version: ["1.21.x", "stable"]
+        goarch: [amd64, "386"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.22.x"
+          go-version: ${{ matrix.go-version }}
+          cache: false
+      - name: Gofmt
+        run: if (gofmt -l .) { gofmt -l .; exit 1 }
+      - name: Vet
+        run: go vet ./...
+        env:
+          GOARCH: ${{ matrix.goarch }}
       - name: Test
         run: go test ./...
+        env:
+          GOARCH: ${{ matrix.goarch }}
