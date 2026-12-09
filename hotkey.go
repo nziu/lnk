@@ -9,11 +9,110 @@ import (
 )
 
 // Hotkey is a shortcut hotkey: a virtual key plus optional modifier flags.
-// The zero Hotkey is no hotkey. Write treats a Hotkey whose Key is zero as
+// The zero Hotkey is no hotkey. [Write] treats a Hotkey whose Key is zero as
 // no hotkey, regardless of Modifiers.
 type Hotkey struct {
 	Key       VirtualKey
 	Modifiers HotkeyModifiers
+}
+
+// ParseHotkey parses the string form produced by [Hotkey.String], so the
+// codec round-trips over its whole domain: modifier tokens are
+// case-insensitive and may appear in any order ("control" is accepted for
+// [ModControl], and non-zero "Mod0xNN" escapes raw modifier bits), and the
+// key token names a Key* constant or a non-zero byte "VK_0xNN". The empty
+// string is the zero [Hotkey]. Anything else fails with [ErrInvalidHotkey].
+func ParseHotkey(s string) (Hotkey, error) {
+	if s == "" {
+		return Hotkey{}, nil
+	}
+	var (
+		mods HotkeyModifiers
+		key  VirtualKey
+	)
+	for _, part := range strings.Split(s, "+") {
+		tok := strings.ToLower(strings.TrimSpace(part))
+		switch tok {
+		case "":
+			return Hotkey{}, fmt.Errorf("%w: %q", ErrInvalidHotkey, s)
+		case "alt":
+			mods |= ModAlt
+		case "ctrl", "control":
+			mods |= ModControl
+		case "shift":
+			mods |= ModShift
+		case "ext":
+			mods |= ModExtended
+		default:
+			if m, ok := parseHexByte(tok, "mod0x"); ok {
+				mods |= HotkeyModifiers(m)
+				continue
+			}
+			if key != 0 {
+				return Hotkey{}, fmt.Errorf("%w: %q", ErrInvalidHotkey, s)
+			}
+			vk, ok := parseKey(tok)
+			if !ok {
+				return Hotkey{}, fmt.Errorf("%w: %q", ErrInvalidHotkey, s)
+			}
+			key = vk
+		}
+	}
+	if key == 0 {
+		return Hotkey{}, fmt.Errorf("%w: %q", ErrInvalidHotkey, s)
+	}
+	return Hotkey{Key: key, Modifiers: mods}, nil
+}
+
+// String renders the canonical display form, with modifiers in a fixed
+// Alt+Ctrl+Shift+Ext order followed by the key name — the same order the
+// historical WScript output used. A Hotkey with Key == 0 renders as "".
+// Key codes the Key* constants do not name render as VK_0xNN; modifier bits
+// above [ModExtended] render as Mod0xNN.
+func (h Hotkey) String() string {
+	if h.Key == 0 {
+		return ""
+	}
+	var b strings.Builder
+	if h.Modifiers&ModAlt != 0 {
+		b.WriteString("Alt+")
+	}
+	if h.Modifiers&ModControl != 0 {
+		b.WriteString("Ctrl+")
+	}
+	if h.Modifiers&ModShift != 0 {
+		b.WriteString("Shift+")
+	}
+	if h.Modifiers&ModExtended != 0 {
+		b.WriteString("Ext+")
+	}
+	if rest := h.Modifiers & 0xF0; rest != 0 {
+		fmt.Fprintf(&b, "Mod0x%02X+", rest)
+	}
+	b.WriteString(h.Key.String())
+	return b.String()
+}
+
+// word packs h into IShellLink's hotkey WORD (high byte modifiers, low byte
+// VK). Rejecting Key > 0xFF prevents high bits from corrupting the modifier
+// byte; clearing modifiers when Key == 0 avoids storing a keyless WORD.
+func (h Hotkey) word() (uint16, error) {
+	if h.Key > 0xFF {
+		return 0, fmt.Errorf("%w: Key %#04X does not fit the hotkey WORD", ErrInvalidHotkey, uint16(h.Key))
+	}
+	if h.Key == 0 {
+		return 0, nil
+	}
+	return uint16(h.Modifiers)<<8 | uint16(h.Key), nil
+}
+
+// hotkeyFromWord drops dangling modifier bits when the low byte (VK) is 0
+// to preserve the keyless == zero Hotkey invariant.
+func hotkeyFromWord(w uint16) Hotkey {
+	if w&0xFF == 0 {
+		return Hotkey{}
+	}
+	return Hotkey{Key: VirtualKey(w & 0xFF), Modifiers: HotkeyModifiers(w >> 8)}
 }
 
 // HotkeyModifiers are the HOTKEYF_* flags Windows stores in the high byte
@@ -27,9 +126,11 @@ const (
 	ModExtended HotkeyModifiers = 0x08 // HOTKEYF_EXT
 )
 
-// VirtualKey is a Windows virtual-key code. Any uint16 value is valid, so
-// shortcuts written by other tools round-trip losslessly even for codes
-// the Key* constants below do not name.
+// VirtualKey is a Windows virtual-key code. Any non-zero byte value
+// (0x01..0xFF) fits the .lnk hotkey WORD, so shortcuts written by other
+// tools round-trip losslessly even for codes the Key* constants below do
+// not name. Values above 0xFF are rejected by [Write] and [ParseHotkey]
+// with [ErrInvalidHotkey].
 type VirtualKey uint16
 
 const (
@@ -105,34 +206,6 @@ const (
 	KeyF24      VirtualKey = 0x87
 )
 
-// String renders the canonical display form, with modifiers in a fixed
-// Alt+Ctrl+Shift+Ext order followed by the key name — the same order the
-// historical WScript output used. Key codes the Key* constants do not name
-// render as VK_0xNN; modifier bits above ModExtended render as Mod0xNN.
-func (h Hotkey) String() string {
-	if h.Key == 0 {
-		return ""
-	}
-	var b strings.Builder
-	if h.Modifiers&ModAlt != 0 {
-		b.WriteString("Alt+")
-	}
-	if h.Modifiers&ModControl != 0 {
-		b.WriteString("Ctrl+")
-	}
-	if h.Modifiers&ModShift != 0 {
-		b.WriteString("Shift+")
-	}
-	if h.Modifiers&ModExtended != 0 {
-		b.WriteString("Ext+")
-	}
-	if rest := h.Modifiers & 0xF0; rest != 0 {
-		fmt.Fprintf(&b, "Mod0x%02X+", rest)
-	}
-	b.WriteString(h.Key.String())
-	return b.String()
-}
-
 // String names the key: "A".."Z", "0".."9", "F1".."F24", the names of the
 // navigation Key* constants, or "VK_0xNN" for anything else.
 func (k VirtualKey) String() string {
@@ -142,109 +215,55 @@ func (k VirtualKey) String() string {
 	case k >= KeyF1 && k <= KeyF24:
 		return "F" + strconv.Itoa(int(k-KeyF1)+1)
 	}
-	switch k {
-	case KeyPageUp:
-		return "PageUp"
-	case KeyPageDown:
-		return "PageDown"
-	case KeyEnd:
-		return "End"
-	case KeyHome:
-		return "Home"
-	case KeyLeft:
-		return "Left"
-	case KeyUp:
-		return "Up"
-	case KeyRight:
-		return "Right"
-	case KeyDown:
-		return "Down"
-	case KeyInsert:
-		return "Insert"
-	case KeyDelete:
-		return "Delete"
+	for _, nk := range namedKeys {
+		if k == nk.key {
+			return nk.name
+		}
 	}
 	return fmt.Sprintf("VK_0x%02X", uint16(k))
 }
 
-// ParseHotkey parses the string form produced by Hotkey.String, so the
-// codec round-trips over its whole domain: modifier tokens are
-// case-insensitive and may appear in any order ("control" is accepted for
-// ModControl), and the key token names a Key* constant or is VK_0xNN.
-// The empty string is the zero Hotkey. Anything else fails with
-// ErrInvalidHotkey.
-func ParseHotkey(s string) (Hotkey, error) {
-	if s == "" {
-		return Hotkey{}, nil
-	}
-	var (
-		mods HotkeyModifiers
-		key  VirtualKey
-	)
-	for _, part := range strings.Split(s, "+") {
-		tok := strings.ToLower(strings.TrimSpace(part))
-		switch tok {
-		case "":
-			return Hotkey{}, fmt.Errorf("%w: %q", ErrInvalidHotkey, s)
-		case "alt":
-			mods |= ModAlt
-		case "ctrl", "control":
-			mods |= ModControl
-		case "shift":
-			mods |= ModShift
-		case "ext":
-			mods |= ModExtended
-		default:
-			if m, ok := parseModHex(tok); ok {
-				mods |= m
-				continue
-			}
-			if key != 0 {
-				return Hotkey{}, fmt.Errorf("%w: %q", ErrInvalidHotkey, s)
-			}
-			vk, ok := parseKey(tok)
-			if !ok {
-				return Hotkey{}, fmt.Errorf("%w: %q", ErrInvalidHotkey, s)
-			}
-			key = vk
-		}
-	}
-	if key == 0 {
-		return Hotkey{}, fmt.Errorf("%w: %q", ErrInvalidHotkey, s)
-	}
-	return Hotkey{Key: key, Modifiers: mods}, nil
+var namedKeys = [...]struct {
+	key  VirtualKey
+	name string
+}{
+	{KeyPageUp, "PageUp"},
+	{KeyPageDown, "PageDown"},
+	{KeyEnd, "End"},
+	{KeyHome, "Home"},
+	{KeyLeft, "Left"},
+	{KeyUp, "Up"},
+	{KeyRight, "Right"},
+	{KeyDown, "Down"},
+	{KeyInsert, "Insert"},
+	{KeyDelete, "Delete"},
 }
 
-// parseModHex parses the "Mod0xNN" escape for modifier bits no constant
-// names; the escape keeps ParseHotkey the exact inverse of String.
-func parseModHex(tok string) (HotkeyModifiers, bool) {
-	if !strings.HasPrefix(tok, "mod0x") {
+// parseHexByte parses a non-zero hex byte escape ("mod0xNN" or "vk_0xNN") so
+// ParseHotkey stays the exact inverse of String (0x00 is rejected because
+// String never emits it and 0 denotes absence).
+func parseHexByte(tok, prefix string) (uint8, bool) {
+	hex, ok := strings.CutPrefix(tok, prefix)
+	if !ok {
 		return 0, false
 	}
-	v, err := strconv.ParseUint(tok[len("mod0x"):], 16, 8)
-	if err != nil {
+	v, err := strconv.ParseUint(hex, 16, 8)
+	if err != nil || v == 0 {
 		return 0, false
 	}
-	return HotkeyModifiers(v), true
+	return uint8(v), true
 }
 
-// parseKey parses a key token; the key code must fit the low byte of the
-// hotkey WORD, so VK_0xNN values above 0xFF are rejected.
 func parseKey(tok string) (VirtualKey, bool) {
-	if strings.HasPrefix(tok, "vk_0x") {
-		v, err := strconv.ParseUint(tok[len("vk_0x"):], 16, 16)
-		if err != nil || v == 0 || v > 0xFF {
-			return 0, false
-		}
+	if v, ok := parseHexByte(tok, "vk_0x"); ok {
 		return VirtualKey(v), true
 	}
 	if len(tok) == 1 {
-		c := tok[0]
 		// tok is already lowercased; letter VK codes are the uppercase ones.
-		if c >= 'a' && c <= 'z' {
+		switch c := tok[0]; {
+		case c >= 'a' && c <= 'z':
 			return VirtualKey(c - 'a' + 'A'), true
-		}
-		if c >= '0' && c <= '9' {
+		case c >= '0' && c <= '9':
 			return VirtualKey(c), true
 		}
 		return 0, false
@@ -253,44 +272,11 @@ func parseKey(tok string) (VirtualKey, bool) {
 		if d, err := strconv.Atoi(tok[1:]); err == nil && d >= 1 && d <= 24 {
 			return KeyF1 + VirtualKey(d-1), true
 		}
-		return 0, false
 	}
-	switch tok {
-	case "pageup":
-		return KeyPageUp, true
-	case "pagedown":
-		return KeyPageDown, true
-	case "end":
-		return KeyEnd, true
-	case "home":
-		return KeyHome, true
-	case "left":
-		return KeyLeft, true
-	case "up":
-		return KeyUp, true
-	case "right":
-		return KeyRight, true
-	case "down":
-		return KeyDown, true
-	case "insert":
-		return KeyInsert, true
-	case "delete":
-		return KeyDelete, true
+	for _, nk := range namedKeys {
+		if strings.EqualFold(tok, nk.name) {
+			return nk.key, true
+		}
 	}
 	return 0, false
-}
-
-// hotkeyWord packs a Hotkey into the WORD Windows stores: low byte key,
-// high byte modifiers. Only meaningful for keys that fit a byte.
-func hotkeyWord(h Hotkey) uint16 {
-	return uint16(h.Modifiers)<<8 | uint16(h.Key)
-}
-
-// hotkeyFromWord unpacks a stored WORD. A word without a key code is no
-// hotkey; dangling modifier bits are dropped.
-func hotkeyFromWord(w uint16) Hotkey {
-	if w&0xFF == 0 {
-		return Hotkey{}
-	}
-	return Hotkey{Key: VirtualKey(w & 0xFF), Modifiers: HotkeyModifiers(w >> 8)}
 }

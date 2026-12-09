@@ -13,6 +13,24 @@ import (
 // not executed, because they create real files. ExampleHotkey_String is
 // executed and its output verified.
 
+func Example() {
+	shortcut := lnk.Shortcut{
+		TargetPath:       `C:\Windows\System32\notepad.exe`,
+		Description:      "Notepad Shortcut",
+		Hotkey:           lnk.Hotkey{Key: lnk.KeyT, Modifiers: lnk.ModAlt | lnk.ModControl},
+		WorkingDirectory: `C:\Windows\System32`,
+	}
+	if err := lnk.Write("notepad.lnk", shortcut); err != nil {
+		log.Fatal(err)
+	}
+
+	got, err := lnk.Read("notepad.lnk")
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(got.Hotkey) // Alt+Ctrl+T
+}
+
 func ExampleWrite() {
 	shortcut := lnk.Shortcut{
 		TargetPath:       `C:\Windows\System32\notepad.exe`,
@@ -35,7 +53,6 @@ func ExampleRead() {
 }
 
 func ExampleParseHotkey() {
-	// From a config file's "Ctrl+Alt+T".
 	hotkey, err := lnk.ParseHotkey("Ctrl+Alt+T")
 	if err != nil {
 		log.Fatal(err)

@@ -51,17 +51,21 @@ fields use their zero value for "absent": a `Shortcut` with only
 `TargetPath` set is a plain, icon-less, normal-window shortcut with no
 hotkey — the shell then shows the target's own icon.
 
-Targets without a file system path (URLs, some UWP app shortcuts) read
+`Read` and `Write` accept relative and forward-slash paths. `TargetPath`
+preserves environment variables (such as `%SystemRoot%`) verbatim on read,
+and targets without a file system path (URLs, some UWP app shortcuts) read
 back with an empty `TargetPath`.
 
 ## Errors
 
-All errors work with `errors.Is`:
+Sentinel and OS errors work with `errors.Is` (and `FACILITY_WIN32` COM errors
+unwrap to `syscall.Errno` for `errors.As`):
 
 - `ErrEmptyPath`, `ErrInvalidExtension`, `ErrEmptyTargetPath` — invalid arguments.
 - `ErrInvalidHotkey` — a `Hotkey.Key` that does not fit the hotkey WORD, or a string `ParseHotkey` cannot parse.
 - `ErrCOMApartment` — the calling goroutine's thread already initialized COM as multi-threaded; run the call from a goroutine that has not.
 - `fs.ErrNotExist` — reading a missing file, or saving into a missing directory.
+- `fs.ErrPermission` — permission denied when reading or saving a shortcut.
 
 ## Migrating from v1
 
