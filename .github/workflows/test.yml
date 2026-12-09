@@ -5,6 +5,14 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   test:
@@ -21,12 +29,26 @@ jobs:
           go-version: ${{ matrix.go-version }}
           cache: false
       - name: Gofmt
-        run: if (gofmt -l .) { gofmt -l .; exit 1 }
+        if: matrix.go-version == 'stable' && matrix.goarch == 'amd64'
+        run: |
+          $out = gofmt -l .
+          if ($out) { $out; exit 1 }
       - name: Vet
         run: go vet ./...
         env:
           GOARCH: ${{ matrix.goarch }}
-      - name: Test
-        run: go test ./...
+      - name: Test (race)
+        if: matrix.goarch == 'amd64'
+        run: go test -race -v ./...
         env:
           GOARCH: ${{ matrix.goarch }}
+      - name: Test
+        if: matrix.goarch != 'amd64'
+        run: go test -v ./...
+        env:
+          GOARCH: ${{ matrix.goarch }}
+      - name: Vet and compile (arm64)
+        if: matrix.goarch == 'amd64'
+        run: go vet ./... && go test -c -o "$env:RUNNER_TEMP\lnk-arm64.test.exe" .
+        env:
+          GOARCH: arm64
