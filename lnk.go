@@ -24,7 +24,8 @@ import (
 // with [errors.Is].
 var (
 	// ErrEmptyPath reports an empty or whitespace-only shortcut path.
-	ErrEmptyPath        = errors.New("lnk: path cannot be empty")
+	ErrEmptyPath = errors.New("lnk: path cannot be empty")
+	// ErrInvalidExtension reports a shortcut path whose extension is not .lnk.
 	ErrInvalidExtension = errors.New("lnk: path must have .lnk extension")
 	// ErrEmptyTargetPath reports a Shortcut with an empty or whitespace-only TargetPath.
 	ErrEmptyTargetPath = errors.New("lnk: TargetPath cannot be empty")
@@ -182,6 +183,25 @@ func Write(path string, sc Shortcut) error {
 	if err != nil {
 		return fmt.Errorf("lnk: failed to save %q: %w", path, err)
 	}
+	var convErr error
+	toUTF16 := func(field, s string) *uint16 {
+		if convErr != nil {
+			return nil
+		}
+		p, err := syscall.UTF16PtrFromString(s)
+		if err != nil {
+			convErr = fmt.Errorf("lnk: failed to set %s: value contains NUL: %w", field, err)
+		}
+		return p
+	}
+	targetUTF16 := toUTF16("TargetPath", sc.TargetPath)
+	argsUTF16 := toUTF16("Arguments", sc.Arguments)
+	descUTF16 := toUTF16("Description", sc.Description)
+	workDirUTF16 := toUTF16("WorkingDirectory", sc.WorkingDirectory)
+	iconPathUTF16 := toUTF16("Icon", icon.Path)
+	if convErr != nil {
+		return convErr
+	}
 
 	a, err := newCOMApartment()
 	if err != nil {
@@ -190,22 +210,22 @@ func Write(path string, sc Shortcut) error {
 	defer a.close()
 
 	sl := a.sl
-	if err := sl.setString(sl.vtbl.setPath, sc.TargetPath); err != nil {
+	if err := sl.setString(sl.vtbl.setPath, targetUTF16); err != nil {
 		return fmt.Errorf("lnk: failed to set TargetPath: %w", err)
 	}
-	if err := sl.setString(sl.vtbl.setArguments, sc.Arguments); err != nil {
+	if err := sl.setString(sl.vtbl.setArguments, argsUTF16); err != nil {
 		return fmt.Errorf("lnk: failed to set Arguments: %w", err)
 	}
-	if err := sl.setString(sl.vtbl.setDescription, sc.Description); err != nil {
+	if err := sl.setString(sl.vtbl.setDescription, descUTF16); err != nil {
 		return fmt.Errorf("lnk: failed to set Description: %w", err)
 	}
-	if err := sl.setString(sl.vtbl.setWorkingDirectory, sc.WorkingDirectory); err != nil {
+	if err := sl.setString(sl.vtbl.setWorkingDirectory, workDirUTF16); err != nil {
 		return fmt.Errorf("lnk: failed to set WorkingDirectory: %w", err)
 	}
 	if err := sl.setHotkey(hkWord); err != nil {
 		return fmt.Errorf("lnk: failed to set Hotkey: %w", err)
 	}
-	if err := sl.setIconLocation(icon.Path, int32(icon.Index)); err != nil {
+	if err := sl.setIconLocation(iconPathUTF16, int32(icon.Index)); err != nil {
 		return fmt.Errorf("lnk: failed to set Icon: %w", err)
 	}
 	if err := sl.setShowCmd(int32(showCmd)); err != nil {
@@ -244,9 +264,5 @@ func persistPathUTF16(path string) (*uint16, error) {
 			return nil, err
 		}
 	}
-	p, err := syscall.UTF16PtrFromString(path)
-	if err != nil {
-		return nil, fmt.Errorf("path contains NUL: %w", err)
-	}
-	return p, nil
+	return syscall.UTF16PtrFromString(path)
 }

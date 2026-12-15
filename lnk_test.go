@@ -232,20 +232,30 @@ func TestHotkeyCodecSymmetry(t *testing.T) {
 
 func TestParseHotkeyInvalid(t *testing.T) {
 	for _, s := range []string{
-		"Ctrl+Alt",       // no key
-		"Ctrl++T",        // empty token
-		"+Ctrl+T",        // leading separator
-		"Ctrl+Alt+T+X",   // two keys
-		"Ctrl+Alt+Bad",   // unknown key
-		"Ctrl+Alt+F25",   // F-key out of range
-		"Ctrl+Alt+F0",    // F-key zero
-		"Ctrl+Alt+Foo",   // multi-letter non-key
-		"Alt+VK_0x00",    // VK zero is no key
-		"Alt+VK_0x100",   // VK beyond the hotkey WORD's low byte
-		"Ctrl+Mod0xZZ",   // malformed hex
-		"Ctrl+Mod0x",     // truncated escape
-		"Ctrl+Mod0x00+T", // zero modifier escape
-		"Ctrl+Alt+ ",     // whitespace-only token
+		"Ctrl+Alt",         // no key
+		"Ctrl++T",          // empty token
+		"+Ctrl+T",          // leading separator
+		"Ctrl+Alt+T+X",     // two keys
+		"Ctrl+Alt+Bad",     // unknown key
+		"Ctrl+Alt+F25",     // F-key out of range
+		"Ctrl+Alt+F0",      // F-key zero
+		"Ctrl+Alt+F01",     // F-key leading zero
+		"Ctrl+Alt+Foo",     // multi-letter non-key
+		"Alt+VK_0x00",      // VK zero is no key
+		"Alt+VK_0x1",       // single-digit VK escape
+		"Alt+VK_0x0041",    // overlong VK escape
+		"Alt+VK_0x100",     // VK beyond the hotkey WORD's low byte
+		"Ctrl+Mod0xZZ",     // malformed hex
+		"Ctrl+Mod0x",       // truncated escape
+		"Ctrl+Mod0x00+T",   // zero modifier escape
+		"Ctrl+Mod0x1+T",    // single-digit modifier escape
+		"Ctrl+Mod0x0010+T", // overlong modifier escape
+		"T+Ctrl",           // modifier after key
+		"Alt+T+Ctrl",       // key before modifier
+		"Ctrl+Ctrl+T",      // duplicate modifier
+		"Ctrl+Control+T",   // duplicate modifier via alias
+		"Ctrl+Mod0x02+T",   // overlapping modifier bit
+		"Ctrl+Alt+ ",       // whitespace-only token
 	} {
 		if _, err := ParseHotkey(s); !errors.Is(err, ErrInvalidHotkey) {
 			t.Errorf("ParseHotkey(%q) = %v, want ErrInvalidHotkey", s, err)
@@ -342,16 +352,30 @@ func TestReadNotALnkFile(t *testing.T) {
 // NUL cannot appear in a Win32 UTF-16 C string; reject it instead of
 // letting the OS silently truncate the path or property at the first NUL.
 func TestNulByte(t *testing.T) {
-	dir := t.TempDir()
-	_, readErr := Read(filepath.Join(dir, "a\x00b.lnk"))
-	cases := []struct {
+	type errCase struct {
 		name string
 		err  error
-	}{
-		{"Write TargetPath", Write(filepath.Join(dir, "t.lnk"), Shortcut{TargetPath: "a\x00b"})},
-		{"Write Icon.Path", Write(filepath.Join(dir, "t.lnk"), Shortcut{TargetPath: notepadPath, Icon: Icon{Path: "a\x00b"}})},
-		{"Write path", Write(filepath.Join(dir, "a\x00b.lnk"), Shortcut{TargetPath: notepadPath})},
+	}
+	dir := t.TempDir()
+	validPath := filepath.Join(dir, "t.lnk")
+	nulPath := filepath.Join(dir, "a\x00b.lnk")
+	_, readErr := Read(nulPath)
+	cases := []errCase{
+		{"Write TargetPath", Write(validPath, Shortcut{TargetPath: "a\x00b"})},
+		{"Write Arguments", Write(validPath, Shortcut{TargetPath: notepadPath, Arguments: "a\x00b"})},
+		{"Write Description", Write(validPath, Shortcut{TargetPath: notepadPath, Description: "a\x00b"})},
+		{"Write WorkingDirectory", Write(validPath, Shortcut{TargetPath: notepadPath, WorkingDirectory: "a\x00b"})},
+		{"Write Icon.Path", Write(validPath, Shortcut{TargetPath: notepadPath, Icon: Icon{Path: "a\x00b"}})},
+		{"Write path", Write(nulPath, Shortcut{TargetPath: notepadPath})},
 		{"Read path", readErr},
+	}
+	if filepath.IsAbs(dir) && !strings.HasPrefix(dir, `\\`) {
+		verbatimNul := `\\?\` + nulPath
+		_, verbatimReadErr := Read(verbatimNul)
+		cases = append(cases,
+			errCase{"Write verbatim path", Write(verbatimNul, Shortcut{TargetPath: notepadPath})},
+			errCase{"Read verbatim path", verbatimReadErr},
+		)
 	}
 	for _, tc := range cases {
 		if tc.err == nil || !errors.Is(tc.err, syscall.EINVAL) || !strings.Contains(tc.err.Error(), "NUL") {
@@ -366,6 +390,47 @@ func TestTargetPathEnvVar(t *testing.T) {
 	const envTarget = `%SystemRoot%\System32\notepad.exe`
 	if got := roundTrip(t, Shortcut{TargetPath: envTarget}); got != bareWant(envTarget) {
 		t.Errorf("got %+v, want %+v", got, bareWant(envTarget))
+	}
+}
+
+// TestNonFilesystemTarget exercises GetPath returning S_FALSE for targets
+// without a file system path (e.g. URLs): Read must report an empty
+// TargetPath while preserving the remaining shortcut properties.
+func TestNonFilesystemTarget(t *testing.T) {
+	got := roundTrip(t, Shortcut{
+		TargetPath:  "https://example.com",
+		Description: "Web Link",
+	})
+	want := Shortcut{
+		TargetPath:  "",
+		Description: "Web Link",
+		WindowState: WindowStateNormal,
+	}
+	if got != want {
+		t.Errorf("got %+v, want %+v", got, want)
+	}
+}
+
+// TestLongArguments verifies that Read grows its UTF-16 buffer past
+// strBufLen instead of silently truncating long Arguments (or splitting a
+// surrogate pair at the buffer boundary).
+func TestLongArguments(t *testing.T) {
+	tests := []struct {
+		name string
+		args string
+	}{
+		{"boundary strBufLen-1", strings.Repeat("a", strBufLen-1)},
+		{"past initial buffer", strings.Repeat("b", 5000)},
+		{"multiple doublings", strings.Repeat("c", 10000)},
+		{"surrogate pair at boundary", strings.Repeat("d", strBufLen-2) + "😀"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := roundTrip(t, Shortcut{TargetPath: notepadPath, Arguments: tt.args})
+			if got.Arguments != tt.args {
+				t.Errorf("Arguments length = %d, want %d", len(got.Arguments), len(tt.args))
+			}
+		})
 	}
 }
 
@@ -545,12 +610,48 @@ func TestMTAApartmentConflict(t *testing.T) {
 		t.Errorf("Read on MTA thread = %v, want ErrCOMApartment", err)
 	}
 
-	// Verify on an MTA thread that invalid paths fail before COM is ever initialized.
+	// Verify on an MTA thread that invalid inputs fail before COM is ever initialized.
 	nulPath := filepath.Join(dir, "a\x00b.lnk")
-	if err := Write(nulPath, Shortcut{TargetPath: notepadPath}); !errors.Is(err, syscall.EINVAL) {
-		t.Errorf("Write(NUL path) on MTA thread = %v, want syscall.EINVAL before COM init", err)
+	_, readNulErr := Read(nulPath)
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"Write(NUL path)", Write(nulPath, Shortcut{TargetPath: notepadPath})},
+		{"Read(NUL path)", readNulErr},
+		{"Write(NUL TargetPath)", Write(path, Shortcut{TargetPath: "a\x00b"})},
+		{"Write(NUL Icon.Path)", Write(path, Shortcut{TargetPath: notepadPath, Icon: Icon{Path: "a\x00b"}})},
+	} {
+		if !errors.Is(tc.err, syscall.EINVAL) {
+			t.Errorf("%s on MTA thread = %v, want syscall.EINVAL before COM init", tc.name, tc.err)
+		}
 	}
-	if _, err := Read(nulPath); !errors.Is(err, syscall.EINVAL) {
-		t.Errorf("Read(NUL path) on MTA thread = %v, want syscall.EINVAL before COM init", err)
+}
+
+func TestSTAApartmentReuse(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	// Initialize STA without COINIT_DISABLE_OLE1DDE to exercise the S_FALSE
+	// path in comApartment.init and confirm CoUninitialize stays balanced.
+	hr, _, _ := coInitializeEx.Call(0, coinitApartmentThreaded)
+	if int32(hr) < 0 {
+		t.Fatalf("CoInitializeEx(STA) failed: 0x%08X", uint32(hr))
+	}
+	defer coUninitialize.Call()
+
+	want := bareWant(notepadPath)
+	if got := roundTrip(t, Shortcut{TargetPath: notepadPath}); got != want {
+		t.Errorf("roundTrip on STA thread = %+v, want %+v", got, want)
+	}
+
+	// Host thread's STA apartment must still be initialized (S_FALSE, not S_OK).
+	hr, _, _ = coInitializeEx.Call(0, coinitApartmentThreaded)
+	if int32(hr) < 0 {
+		t.Fatalf("post-call CoInitializeEx(STA) failed: 0x%08X", uint32(hr))
+	}
+	defer coUninitialize.Call()
+	if uint32(hr) != sFalse {
+		t.Errorf("post-call CoInitializeEx(STA) = 0x%08X, want S_FALSE (0x%08X)", uint32(hr), sFalse)
 	}
 }

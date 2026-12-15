@@ -18,10 +18,11 @@ type Hotkey struct {
 
 // ParseHotkey parses the string form produced by [Hotkey.String], so the
 // codec round-trips over its whole domain: modifier tokens are
-// case-insensitive and may appear in any order ("control" is accepted for
-// [ModControl], and non-zero "Mod0xNN" escapes raw modifier bits), and the
-// key token names a Key* constant or a non-zero byte "VK_0xNN". The empty
-// string is the zero [Hotkey]. Anything else fails with [ErrInvalidHotkey].
+// case-insensitive, unique, and may appear in any order before the key
+// ("control" is accepted for [ModControl], and non-zero two-digit "Mod0xNN"
+// escapes raw modifier bits), and the final key token names a Key* constant
+// or a non-zero two-digit byte "VK_0xNN". The empty string is the zero
+// [Hotkey]. Anything else fails with [ErrInvalidHotkey].
 func ParseHotkey(s string) (Hotkey, error) {
 	if s == "" {
 		return Hotkey{}, nil
@@ -31,32 +32,38 @@ func ParseHotkey(s string) (Hotkey, error) {
 		key  VirtualKey
 	)
 	for _, part := range strings.Split(s, "+") {
+		if key != 0 {
+			return Hotkey{}, fmt.Errorf("%w: %q", ErrInvalidHotkey, s)
+		}
 		tok := strings.ToLower(strings.TrimSpace(part))
+		var mod HotkeyModifiers
 		switch tok {
 		case "":
 			return Hotkey{}, fmt.Errorf("%w: %q", ErrInvalidHotkey, s)
 		case "alt":
-			mods |= ModAlt
+			mod = ModAlt
 		case "ctrl", "control":
-			mods |= ModControl
+			mod = ModControl
 		case "shift":
-			mods |= ModShift
+			mod = ModShift
 		case "ext":
-			mods |= ModExtended
+			mod = ModExtended
 		default:
 			if m, ok := parseHexByte(tok, "mod0x"); ok {
-				mods |= HotkeyModifiers(m)
+				mod = HotkeyModifiers(m)
+			} else {
+				vk, ok := parseKey(tok)
+				if !ok {
+					return Hotkey{}, fmt.Errorf("%w: %q", ErrInvalidHotkey, s)
+				}
+				key = vk
 				continue
 			}
-			if key != 0 {
-				return Hotkey{}, fmt.Errorf("%w: %q", ErrInvalidHotkey, s)
-			}
-			vk, ok := parseKey(tok)
-			if !ok {
-				return Hotkey{}, fmt.Errorf("%w: %q", ErrInvalidHotkey, s)
-			}
-			key = vk
 		}
+		if mods&mod != 0 {
+			return Hotkey{}, fmt.Errorf("%w: %q", ErrInvalidHotkey, s)
+		}
+		mods |= mod
 	}
 	if key == 0 {
 		return Hotkey{}, fmt.Errorf("%w: %q", ErrInvalidHotkey, s)
@@ -239,12 +246,12 @@ var namedKeys = [...]struct {
 	{KeyDelete, "Delete"},
 }
 
-// parseHexByte parses a non-zero hex byte escape ("mod0xNN" or "vk_0xNN") so
-// ParseHotkey stays the exact inverse of String (0x00 is rejected because
-// String never emits it and 0 denotes absence).
+// parseHexByte parses a non-zero two-digit hex byte escape ("mod0xNN" or
+// "vk_0xNN") so ParseHotkey stays the exact inverse of String (0x00 is
+// rejected because String never emits it and 0 denotes absence).
 func parseHexByte(tok, prefix string) (uint8, bool) {
 	hex, ok := strings.CutPrefix(tok, prefix)
-	if !ok {
+	if !ok || len(hex) != 2 {
 		return 0, false
 	}
 	v, err := strconv.ParseUint(hex, 16, 8)
@@ -268,7 +275,7 @@ func parseKey(tok string) (VirtualKey, bool) {
 		}
 		return 0, false
 	}
-	if len(tok) > 1 && tok[0] == 'f' {
+	if len(tok) > 1 && tok[0] == 'f' && tok[1] >= '1' && tok[1] <= '9' {
 		if d, err := strconv.Atoi(tok[1:]); err == nil && d >= 1 && d <= 24 {
 			return KeyF1 + VirtualKey(d-1), true
 		}

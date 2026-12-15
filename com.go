@@ -9,6 +9,13 @@ package lnk
 // The vtable structs mirror the ABI slot order of their interfaces. That
 // order was cross-checked against generated windows-rs metadata and against
 // a live ShellLink object; a misplaced field corrupts every call after it.
+//
+// All pointer-to-uintptr conversions are written directly in syscall.SyscallN
+// (unsafe.Pointer rule 4 / //go:uintptrkeepalive) and syscall.LazyProc.Call
+// (//go:uintptrescapes) argument lists so the compiler keeps the referenced
+// objects alive across the call. Do not introduce Go wrapper functions that
+// accept pre-converted uintptr pointers, as ordinary functions lack these
+// compiler directives.
 
 import (
 	"fmt"
@@ -29,9 +36,12 @@ const (
 	// SLGP_RAWPATH preserves environment variables (e.g. %SystemRoot%)
 	// verbatim instead of expanding them on Read.
 	slgpRawPath = 0x4
-	// One buffer size for every string getter, generous beyond any
-	// stored property.
-	strBufLen = 4096
+	// Initial buffer size for string getters (well past MAX_PATH for GetPath
+	// and GetIconLocation). getString grows up to maxStrBufLen if Windows
+	// fills the buffer (e.g. long Arguments); MS-SHLLINK StringData counts
+	// are uint16 (max 65535 + NUL).
+	strBufLen    = 4096
+	maxStrBufLen = 65536
 
 	sOK    = 0x0
 	sFalse = 0x1
@@ -162,15 +172,11 @@ type shellLink struct{ vtbl *shellLinkVtbl }
 func (sl *shellLink) queryInterface(iid *syscall.GUID, out unsafe.Pointer) error {
 	hr, _, _ := syscall.SyscallN(sl.vtbl.queryInterface,
 		uintptr(unsafe.Pointer(sl)), uintptr(unsafe.Pointer(iid)), uintptr(out))
-	runtime.KeepAlive(sl)
-	runtime.KeepAlive(iid)
-	runtime.KeepAlive(out)
 	return hresultErr(hr)
 }
 
 func (sl *shellLink) release() {
 	syscall.SyscallN(sl.vtbl.release, uintptr(unsafe.Pointer(sl)))
-	runtime.KeepAlive(sl)
 }
 
 // getPath calls GetPath with SLGP_RAWPATH into buf. S_FALSE means the target
@@ -184,9 +190,6 @@ func (sl *shellLink) getPath(buf []uint16) (string, error) {
 	hr, _, _ := syscall.SyscallN(sl.vtbl.getPath,
 		uintptr(unsafe.Pointer(sl)), uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)),
 		uintptr(unsafe.Pointer(&fd)), slgpRawPath)
-	runtime.KeepAlive(sl)
-	runtime.KeepAlive(buf)
-	runtime.KeepAlive(&fd)
 	if err := hresultErr(hr); err != nil {
 		return "", err
 	}
@@ -196,38 +199,48 @@ func (sl *shellLink) getPath(buf []uint16) (string, error) {
 	return syscall.UTF16ToString(buf), nil
 }
 
+// growBuf returns a larger buffer when buf was filled to capacity (meaning
+// Windows may have truncated the string at len(buf)-1 UTF-16 code units).
+func growBuf(buf []uint16) ([]uint16, bool) {
+	if len(buf) < 2 || buf[len(buf)-2] == 0 || len(buf) >= maxStrBufLen {
+		return nil, false
+	}
+	next := len(buf) * 2
+	if next > maxStrBufLen {
+		next = maxStrBufLen
+	}
+	return make([]uint16, next), true
+}
+
 // getString factors out the shared (LPWSTR, int) vtable call used by
 // multiple IShellLinkW getters. buf is cleared before each call so stale
 // data from a previous field cannot leak if a getter leaves buf untouched.
 func (sl *shellLink) getString(fn uintptr, buf []uint16) (string, error) {
-	clear(buf)
-	hr, _, _ := syscall.SyscallN(fn,
-		uintptr(unsafe.Pointer(sl)), uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
-	runtime.KeepAlive(sl)
-	runtime.KeepAlive(buf)
-	if err := hresultErr(hr); err != nil {
-		return "", err
+	for {
+		clear(buf)
+		hr, _, _ := syscall.SyscallN(fn,
+			uintptr(unsafe.Pointer(sl)), uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+		if err := hresultErr(hr); err != nil {
+			return "", err
+		}
+		if next, ok := growBuf(buf); ok {
+			buf = next
+			continue
+		}
+		return syscall.UTF16ToString(buf), nil
 	}
-	return syscall.UTF16ToString(buf), nil
 }
 
 // setString factors out the shared (LPCWSTR) vtable call used by multiple
 // IShellLinkW setters.
-func (sl *shellLink) setString(fn uintptr, s string) error {
-	p, err := syscall.UTF16PtrFromString(s)
-	if err != nil {
-		return fmt.Errorf("value contains NUL: %w", err)
-	}
+func (sl *shellLink) setString(fn uintptr, p *uint16) error {
 	hr, _, _ := syscall.SyscallN(fn, uintptr(unsafe.Pointer(sl)), uintptr(unsafe.Pointer(p)))
-	runtime.KeepAlive(sl)
-	runtime.KeepAlive(p)
 	return hresultErr(hr)
 }
 
 func (sl *shellLink) getHotkey() (uint16, error) {
 	var w uint16
 	hr, _, _ := syscall.SyscallN(sl.vtbl.getHotkey, uintptr(unsafe.Pointer(sl)), uintptr(unsafe.Pointer(&w)))
-	runtime.KeepAlive(sl)
 	if err := hresultErr(hr); err != nil {
 		return 0, err
 	}
@@ -236,14 +249,12 @@ func (sl *shellLink) getHotkey() (uint16, error) {
 
 func (sl *shellLink) setHotkey(w uint16) error {
 	hr, _, _ := syscall.SyscallN(sl.vtbl.setHotkey, uintptr(unsafe.Pointer(sl)), uintptr(w))
-	runtime.KeepAlive(sl)
 	return hresultErr(hr)
 }
 
 func (sl *shellLink) getShowCmd() (int32, error) {
 	var cmd int32
 	hr, _, _ := syscall.SyscallN(sl.vtbl.getShowCmd, uintptr(unsafe.Pointer(sl)), uintptr(unsafe.Pointer(&cmd)))
-	runtime.KeepAlive(sl)
 	if err := hresultErr(hr); err != nil {
 		return 0, err
 	}
@@ -252,7 +263,6 @@ func (sl *shellLink) getShowCmd() (int32, error) {
 
 func (sl *shellLink) setShowCmd(cmd int32) error {
 	hr, _, _ := syscall.SyscallN(sl.vtbl.setShowCmd, uintptr(unsafe.Pointer(sl)), uintptr(cmd))
-	runtime.KeepAlive(sl)
 	return hresultErr(hr)
 }
 
@@ -262,23 +272,15 @@ func (sl *shellLink) getIconLocation(buf []uint16) (string, int32, error) {
 	hr, _, _ := syscall.SyscallN(sl.vtbl.getIconLocation,
 		uintptr(unsafe.Pointer(sl)), uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)),
 		uintptr(unsafe.Pointer(&index)))
-	runtime.KeepAlive(sl)
-	runtime.KeepAlive(buf)
 	if err := hresultErr(hr); err != nil {
 		return "", 0, err
 	}
 	return syscall.UTF16ToString(buf), index, nil
 }
 
-func (sl *shellLink) setIconLocation(path string, index int32) error {
-	p, err := syscall.UTF16PtrFromString(path)
-	if err != nil {
-		return fmt.Errorf("value contains NUL: %w", err)
-	}
+func (sl *shellLink) setIconLocation(p *uint16, index int32) error {
 	hr, _, _ := syscall.SyscallN(sl.vtbl.setIconLocation,
 		uintptr(unsafe.Pointer(sl)), uintptr(unsafe.Pointer(p)), uintptr(index))
-	runtime.KeepAlive(sl)
-	runtime.KeepAlive(p)
 	return hresultErr(hr)
 }
 
@@ -293,7 +295,6 @@ type persistFile struct{ vtbl *persistFileVtbl }
 
 func (pf *persistFile) release() {
 	syscall.SyscallN(pf.vtbl.release, uintptr(unsafe.Pointer(pf)))
-	runtime.KeepAlive(pf)
 }
 
 // load uses STGM_READ so IPersistFile::Load fails on missing files instead
@@ -301,8 +302,6 @@ func (pf *persistFile) release() {
 func (pf *persistFile) load(p *uint16) error {
 	hr, _, _ := syscall.SyscallN(pf.vtbl.load,
 		uintptr(unsafe.Pointer(pf)), uintptr(unsafe.Pointer(p)), stgmRead)
-	runtime.KeepAlive(pf)
-	runtime.KeepAlive(p)
 	return hresultErr(hr)
 }
 
@@ -310,8 +309,6 @@ func (pf *persistFile) save(p *uint16) error {
 	// Either fRemember value would do — nothing queries the remembered
 	// file — but TRUE keeps v1's Save semantics.
 	hr, _, _ := syscall.SyscallN(pf.vtbl.save, uintptr(unsafe.Pointer(pf)), uintptr(unsafe.Pointer(p)), 1)
-	runtime.KeepAlive(pf)
-	runtime.KeepAlive(p)
 	return hresultErr(hr)
 }
 
